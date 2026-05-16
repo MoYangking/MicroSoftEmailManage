@@ -41,6 +41,7 @@ const elements = {
     accountMessage: document.getElementById("account-message"),
     autoRefreshState: document.getElementById("auto-refresh-state"),
     copyMailAddressBtn: document.getElementById("copy-mail-address-btn"),
+    downloadDbBtn: document.getElementById("download-db-btn"),
     importBtn: document.getElementById("import-btn"),
     importInput: document.getElementById("import-input"),
     importMessage: document.getElementById("import-message"),
@@ -96,6 +97,8 @@ const elements = {
     tagsInput: document.getElementById("tags-input"),
     mailAccountRemark: document.getElementById("mail-account-remark"),
     toggleAutoRefreshBtn: document.getElementById("toggle-auto-refresh-btn"),
+    uploadDbBtn: document.getElementById("upload-db-btn"),
+    uploadDbInput: document.getElementById("upload-db-input"),
     viewPanels: Array.from(document.querySelectorAll(".view-panel")),
     viewTitle: document.getElementById("view-title")
 };
@@ -142,6 +145,14 @@ if (!state.token) {
 const EMPTY_REMARK_TEXT = "暂无备注";
 const SAVE_REMARK_SUCCESS_TEXT = "备注保存成功";
 const LOG_PAGE_SIZE_OPTIONS = [10, 30, 50];
+text.downloadDb = "下载数据库";
+text.downloadDbLoading = "正在准备数据库文件...";
+text.downloadDbSuccess = "数据库下载已开始";
+text.uploadDb = "上传数据库";
+text.uploadDbLoading = "正在上传数据库...";
+text.uploadDbSuccess = "数据库上传成功，页面数据已刷新";
+text.uploadDbConfirm = "确定要用上传的数据库覆盖当前数据吗？此操作会立即生效。";
+text.uploadDbSelect = "请先选择要上传的数据库文件";
 
 Object.assign(text, {
     logsTitle: "刷新日志",
@@ -365,6 +376,18 @@ function getMailBodyRenderMode(body) {
 function setMessage(target, message, isError = false) {
     target.textContent = message;
     target.classList.toggle("is-error", isError);
+}
+
+function getCurrentViewMessageTarget() {
+    if (state.currentView === "mails") {
+        return elements.mailMessage;
+    }
+
+    if (state.currentView === "logs") {
+        return elements.refreshLogMessage;
+    }
+
+    return elements.accountMessage;
 }
 
 function matchesTagFilter(account, selectedTag) {
@@ -854,6 +877,123 @@ function setRefreshLogRunLoading(isLoading) {
     elements.refreshLogRunBtn.textContent = isLoading
         ? text.refreshLogsRunning
         : text.refreshLogsRun;
+}
+
+function setDownloadDbLoading(isLoading) {
+    elements.downloadDbBtn.disabled = isLoading;
+    elements.downloadDbBtn.textContent = isLoading
+        ? text.downloadDbLoading
+        : text.downloadDb;
+}
+
+function setUploadDbLoading(isLoading) {
+    elements.uploadDbBtn.disabled = isLoading;
+    elements.uploadDbInput.disabled = isLoading;
+    elements.uploadDbBtn.textContent = isLoading
+        ? text.uploadDbLoading
+        : text.uploadDb;
+}
+
+async function downloadDatabase() {
+    const target = getCurrentViewMessageTarget();
+    let downloadUrl = "";
+
+    setDownloadDbLoading(true);
+    setMessage(target, text.downloadDbLoading, false);
+
+    try {
+        const response = await fetch("/api/database/download", {
+            headers: {
+                "X-Token": state.token
+            }
+        });
+
+        if (response.status === 401) {
+            localStorage.removeItem("mail_manager_token");
+            window.location.href = "/";
+            throw new Error(text.loginExpired);
+        }
+
+        if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            throw new Error(data.detail || text.requestFailed);
+        }
+
+        const blob = await response.blob();
+        downloadUrl = window.URL.createObjectURL(blob);
+
+        const link = document.createElement("a");
+        link.href = downloadUrl;
+        link.download = "mail.db";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+
+        setMessage(target, text.downloadDbSuccess, false);
+    } catch (error) {
+        setMessage(target, error.message || text.requestFailed, true);
+    } finally {
+        if (downloadUrl) {
+            window.setTimeout(() => window.URL.revokeObjectURL(downloadUrl), 1000);
+        }
+        setDownloadDbLoading(false);
+    }
+}
+
+async function refreshDataAfterDatabaseUpload() {
+    await loadAccounts({ silent: true });
+    await loadTokenRefreshLogs({ silent: true });
+
+    if (state.currentView === "mails" && state.selectedAccountId) {
+        await loadMails({ silent: true });
+    }
+}
+
+async function uploadSelectedDatabase(file) {
+    const target = getCurrentViewMessageTarget();
+
+    if (!file) {
+        setMessage(target, text.uploadDbSelect, true);
+        return;
+    }
+
+    if (!window.confirm(text.uploadDbConfirm)) {
+        elements.uploadDbInput.value = "";
+        return;
+    }
+
+    setUploadDbLoading(true);
+    setMessage(target, text.uploadDbLoading, false);
+
+    try {
+        const response = await fetch("/api/database/upload", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/octet-stream",
+                "X-Token": state.token
+            },
+            body: file
+        });
+
+        if (response.status === 401) {
+            localStorage.removeItem("mail_manager_token");
+            window.location.href = "/";
+            throw new Error(text.loginExpired);
+        }
+
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(data.detail || text.requestFailed);
+        }
+
+        await refreshDataAfterDatabaseUpload();
+        setMessage(target, data.message || text.uploadDbSuccess, false);
+    } catch (error) {
+        setMessage(target, error.message || text.requestFailed, true);
+    } finally {
+        elements.uploadDbInput.value = "";
+        setUploadDbLoading(false);
+    }
 }
 
 async function loadTokenRefreshLogs({ silent = false } = {}) {
@@ -1354,6 +1494,12 @@ elements.saveTagsBtn.addEventListener("click", saveTags);
 elements.saveRemarkBtn.addEventListener("click", saveRemark);
 elements.openMailsBtn.addEventListener("click", openSelectedAccountMails);
 elements.copyMailAddressBtn.addEventListener("click", copySelectedEmailAddress);
+elements.downloadDbBtn.addEventListener("click", downloadDatabase);
+elements.uploadDbBtn.addEventListener("click", () => elements.uploadDbInput.click());
+elements.uploadDbInput.addEventListener("change", () => {
+    const [file] = elements.uploadDbInput.files || [];
+    uploadSelectedDatabase(file);
+});
 elements.toggleAutoRefreshBtn.addEventListener("click", toggleAutoRefresh);
 elements.remarkModalBackdrop.addEventListener("click", closeRemarkModal);
 elements.remarkModalCancelBtn.addEventListener("click", closeRemarkModal);
@@ -1436,6 +1582,8 @@ updateAutoRefreshUi();
 updateViewActions();
 updateMailActions();
 updateMailMobileView();
+setDownloadDbLoading(false);
+setUploadDbLoading(false);
 setRefreshLogRunLoading(false);
 renderRefreshLogs();
 loadAccounts();

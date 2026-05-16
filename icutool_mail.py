@@ -1,4 +1,6 @@
 import os
+import sqlite3
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -6,14 +8,15 @@ from typing import Optional
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
-from database import Base, SessionLocal, engine
+from database import Base, SessionLocal, engine, get_sqlite_database_path
 from mail_service import MailServiceError, load_account_mails
 from models import MailAccount, TokenRefreshLog
 from token_refresh_service import (
@@ -62,6 +65,43 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def cleanup_temp_file(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def copy_sqlite_database(source_path: Path, target_path: Path) -> None:
+    with sqlite3.connect(str(source_path), timeout=30) as source_conn:
+        with sqlite3.connect(str(target_path), timeout=30) as target_conn:
+            source_conn.backup(target_conn)
+
+
+def validate_uploaded_database(upload_path: Path) -> None:
+    with upload_path.open("rb") as file_obj:
+        header = file_obj.read(16)
+
+    if header != b"SQLite format 3\x00":
+        raise HTTPException(status_code=400, detail="上传文件不是有效的 SQLite 数据库")
+
+    try:
+        with sqlite3.connect(str(upload_path), timeout=30) as upload_conn:
+            integrity_row = upload_conn.execute("PRAGMA integrity_check").fetchone()
+            if not integrity_row or str(integrity_row[0]).lower() != "ok":
+                raise HTTPException(status_code=400, detail="上传的数据库文件已损坏")
+
+            table_names = {
+                str(row[0])
+                for row in upload_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=400, detail=f"读取上传数据库失败：{exc}") from exc
+
+    if "mail_account" not in table_names:
+        raise HTTPException(status_code=400, detail="上传的数据库不是当前系统可识别的 mail.db")
 
 
 def require_token(x_token: Optional[str] = Header(default=None)):
@@ -278,6 +318,102 @@ def list_token_refresh_logs(
             "total": total,
             "total_pages": total_pages,
         },
+    }
+
+
+@app.get("/api/database/download", dependencies=[Depends(require_token)])
+def download_database():
+    try:
+        source_path = get_sqlite_database_path()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    if not source_path.exists():
+        raise HTTPException(status_code=404, detail="数据库文件不存在")
+
+    backup_file = tempfile.NamedTemporaryFile(prefix="mail-manager-", suffix=".db", delete=False)
+    backup_path = Path(backup_file.name)
+    backup_file.close()
+
+    try:
+        copy_sqlite_database(source_path, backup_path)
+    except sqlite3.Error as exc:
+        cleanup_temp_file(backup_path)
+        raise HTTPException(status_code=500, detail=f"导出数据库失败：{exc}") from exc
+
+    return FileResponse(
+        path=str(backup_path),
+        media_type="application/octet-stream",
+        filename="mail.db",
+        background=BackgroundTask(cleanup_temp_file, backup_path),
+    )
+
+
+@app.post("/api/database/upload", dependencies=[Depends(require_token)])
+async def upload_database(request: Request):
+    try:
+        target_path = get_sqlite_database_path()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    upload_temp_file = tempfile.NamedTemporaryFile(prefix="mail-manager-upload-", suffix=".db", delete=False)
+    upload_temp_path = Path(upload_temp_file.name)
+    upload_temp_file.close()
+
+    rollback_temp_file = tempfile.NamedTemporaryFile(prefix="mail-manager-rollback-", suffix=".db", delete=False)
+    rollback_temp_path = Path(rollback_temp_file.name)
+    rollback_temp_file.close()
+
+    database_replaced = False
+
+    try:
+        with upload_temp_path.open("wb") as file_obj:
+            async for chunk in request.stream():
+                if chunk:
+                    file_obj.write(chunk)
+
+        if upload_temp_path.stat().st_size == 0:
+            raise HTTPException(status_code=400, detail="上传文件不能为空")
+
+        validate_uploaded_database(upload_temp_path)
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        stop_token_refresh_scheduler()
+        engine.dispose()
+
+        if target_path.exists():
+            copy_sqlite_database(target_path, rollback_temp_path)
+
+        copy_sqlite_database(upload_temp_path, target_path)
+        database_replaced = True
+
+        engine.dispose()
+        Base.metadata.create_all(bind=engine)
+        ensure_mail_account_schema()
+        ensure_token_refresh_log_schema()
+    except HTTPException:
+        if database_replaced and rollback_temp_path.exists() and rollback_temp_path.stat().st_size > 0:
+            engine.dispose()
+            copy_sqlite_database(rollback_temp_path, target_path)
+            engine.dispose()
+        raise
+    except Exception as exc:
+        if database_replaced and rollback_temp_path.exists() and rollback_temp_path.stat().st_size > 0:
+            try:
+                engine.dispose()
+                copy_sqlite_database(rollback_temp_path, target_path)
+                engine.dispose()
+            except Exception:
+                pass
+        raise HTTPException(status_code=500, detail=f"上传数据库失败：{exc}") from exc
+    finally:
+        cleanup_temp_file(upload_temp_path)
+        cleanup_temp_file(rollback_temp_path)
+        start_token_refresh_scheduler()
+
+    return {
+        "ok": True,
+        "message": "数据库上传成功",
     }
 
 
