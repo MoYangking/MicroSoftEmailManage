@@ -1,0 +1,7 @@
+.idea
+mail.db
+data
+html
+__pycache__
+.env*
+!.env.example
