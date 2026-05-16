@@ -4,7 +4,7 @@ services:
       context: .
     restart: unless-stopped
     ports:
-      - "${HOST_PORT:-10019}:10019"
+      - "${HOST_PORT:-7860}:7860"
     environment:
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-admin123}"
       DATABASE_URL: "sqlite:////data/mail.db"
@@ -18,7 +18,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "from urllib.request import urlopen; urlopen('http://127.0.0.1:10019/health', timeout=3).read()",
+          "from urllib.request import urlopen; urlopen('http://127.0.0.1:7860/health', timeout=3).read()",
         ]
       interval: 30s
       timeout: 5s

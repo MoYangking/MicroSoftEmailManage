@@ -190,7 +190,7 @@ python icutool_mail.py
 启动后访问：
 
 ```text
-http://IP:10019
+http://IP:7860
 ```
 
 ## 数据存储说明

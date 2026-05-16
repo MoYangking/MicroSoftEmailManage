@@ -14,6 +14,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-EXPOSE 10019
+EXPOSE 7860
 
 CMD ["python", "icutool_mail.py"]

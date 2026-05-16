@@ -31,6 +31,7 @@ from token_refresh_service import (
 
 APP_DIR = Path(__file__).resolve().parent
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
+APP_PORT = int(os.getenv("APP_PORT", os.getenv("PORT", "7860")))
 
 
 def configure_runtime_timezone() -> None:
@@ -450,4 +451,4 @@ def health():
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=10019)
+    uvicorn.run(app, host="0.0.0.0", port=APP_PORT)
